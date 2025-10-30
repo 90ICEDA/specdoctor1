@@ -197,17 +197,31 @@ class Preprocessor:
             lines = fd.readlines()
 
         pattern = '^transient:.*' if thd == 3 else '^receive:.*'
+        skip_secret_data = False
+        secret_slots = self.dsize // (8 * 2)
         with open(f'{ret}.S', 'w') as fd:
             for line in lines:
-                fd.write(line)
+                if skip_secret_data:
+                    skip_secret_data = False
+                    continue
 
                 if re.match(pattern, line):
+                    fd.write(line)
                     fd.write(asm)
                 elif seed != None and 'secret:' in line:
-                    for i in range(self.dsize // (8 * 2)):
+                    choice = self.rand.randint(0, secret_slots - 1)
+
+                    for i in range(secret_slots):
+                        if i == choice:
+                            fd.write('secret:\n')
+
                         r0 = self.rand.randint(0, 0xffffffffffffffff)
                         r1 = self.rand.randint(0, 0xffffffffffffffff)
                         fd.write(f'    .dword {hex(r0)}, {hex(r1)}\n')
+
+                    skip_secret_data = True
+                else:
+                    fd.write(line)
 
         self.rand.seed(time.time())
         self.randLock.release()

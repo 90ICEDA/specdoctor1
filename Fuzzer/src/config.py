@@ -30,7 +30,7 @@ class Confs:
     l1_thr: float = 0.5
     keep: bool = True
 
-    atk: str = '' # S2M, U2S, U2M
+    atk: List[str] = [] # S2M, U2S, U2M
     com: str = '' # ATTACKER, VICTIM
     # ==============================================================
     # Generator
@@ -67,8 +67,22 @@ class Confs:
             assert unsupported == set([]), f'{unsupported} not supported'
 
         elif name == 'atk':
-            assert value in ['S2M', 'U2S', 'U2M'], \
-                f'atk({value}) should be one of "S2M", "U2S", "U2M"'
+            if isinstance(value, str):
+                value = [v.strip() for v in value.split(',') if v.strip()]
+            elif isinstance(value, (list, tuple, set)):
+                value = [str(v).strip() for v in value if str(v).strip()]
+            else:
+                raise AssertionError(
+                    f'atk({value}) should be a string or iterable of attacks')
+
+            assert value, 'atk should contain at least one attack scenario'
+
+            invalid = [v for v in value if v not in ['S2M', 'U2S', 'U2M']]
+            assert not invalid, \
+                f'atk({invalid[0]}) should be one of "S2M", "U2S", "U2M"'
+
+            setattr(self, name, value)
+            return
 
         elif name == 'com':
             assert value in ['ATTACKER', 'VICTIM'], \
@@ -94,7 +108,7 @@ class Confs:
         assert self.atk and self.com, \
             'ATTACK, COMMIT not set'
 
-        assert not (self.atk == 'U2M' and self.com == 'VICTIM'), \
+        assert 'U2M' not in self.atk or self.com != 'VICTIM', \
             'U2M and VICTIM cannot be set together'
 
 CONF = Confs()

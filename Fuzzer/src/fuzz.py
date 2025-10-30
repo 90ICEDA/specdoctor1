@@ -166,7 +166,7 @@ class SpecDoctorFuzzer:
         self.t1_thr = conf.t1_thr
         self.t3_thr = conf.t3_thr
         self.l1_thr = conf.l1_thr
-        self.atk = conf.atk
+        self.atk_pool = list(conf.atk)
         self.com = conf.com
         self.enum = 0
 
@@ -205,7 +205,8 @@ class SpecDoctorFuzzer:
         self.cur = psutil.Process()
         print(f'[SpecDoctor] Start Fuzzing to Find Transient Execution Attack')
         print(f'             Target: {self.target}')
-        print(f'             Attack: {self.atk}, Launch: {self.com}')
+        atk_desc = ','.join(self.atk_pool)
+        print(f'             Attack: {atk_desc}, Launch: {self.com}')
         print(f'             Output: {self.output}\n')
 
         if self.verbose:
@@ -377,14 +378,24 @@ class SpecDoctorFuzzer:
     @twrapper(1)
     def thread1(self, tid: int):
         wszMapSemR = self.wszMapLock.gen_rlock()
-        blocked = ['sfence.vma'] if (self.atk in ['U2M', 'U2S']
-                                     and self.com == 'ATTACKER') else []
-        gen = Generator(self.conf.supported_isa,
-                        self.conf.blocking_instructions + blocked,
-                        {'call': 18})
+        gen_cache: Dict[Tuple[str, str], Generator] = {}
 
-        def get_codes(prg: Optional[str], new: bool, loc='MEM') -> (str, List[str], str, str):
+        def get_generator(atk: str, com: str) -> Generator:
+            blocked = ['sfence.vma'] if (atk in ['U2M', 'U2S']
+                                         and com == 'ATTACKER') else []
+            key = (atk, com)
+            if key not in gen_cache:
+                gen_cache[key] = Generator(self.conf.supported_isa,
+                                           self.conf.blocking_instructions + blocked,
+                                           {'call': 18})
+            return gen_cache[key]
+
+        def get_codes(gen: Optional[Generator], prg: Optional[str], new: bool,
+                      loc='MEM') -> (str, List[str], str, str):
             secret_in_l1 = True if loc == 'L1' else False
+
+            if new and gen is None:
+                raise Exception('Generator required when creating new code')
 
             get_pfx = ((lambda *_: gen.create_prefix(PFX, secret_in_l1)) if new
                        else (lambda x: self.pre.extract_block(x, PFX)))
@@ -421,7 +432,7 @@ class SpecDoctorFuzzer:
                 name = self.prev_trgs.get()
                 prg = f'{self.triggers}/{name}'
 
-                pfx, prps, funcs, asm = get_codes(prg, False)
+                pfx, prps, funcs, asm = get_codes(None, prg, False)
                 atk, com, ent, loc = parse_name(name)[0:4]
 
                 os.remove(f'{prg}.S')
@@ -434,20 +445,22 @@ class SpecDoctorFuzzer:
                                                  in v[0]])
                 prg = f'{self.triggers}/{name}'
 
-                pfx, prps, funcs, seed = get_codes(prg, False)
+                pfx, prps, funcs, seed = get_codes(None, prg, False)
+
+                atk, com, ent, loc = parse_name(name)[0:4]
+                gen = get_generator(atk, com)
 
                 prps, asm = gen.mutate_tc(TC, seed.split('\n'),
                                           [p.split('\n') for p in prps], tlabel)
                 wszMapSemR.release()
-
-                atk, com, ent, loc = parse_name(name)[0:4]
             else:
                 loc = wRandom([('L1', self.l1_thr), ('MEM', 1 - self.l1_thr)])
-                pfx, prps, funcs, asm = get_codes(None, True, loc)
-
-                atk = self.atk
+                atk = random.choice(self.atk_pool)
                 com = self.com
                 ent = random.randint(0, 0xffffffff)
+
+                gen = get_generator(atk, com)
+                pfx, prps, funcs, asm = get_codes(gen, None, True, loc)
 
             prg = self.pre.embed_attack(pfx, prps, funcs, asm,
                                         ent, tid)
@@ -562,33 +575,22 @@ class SpecDoctorFuzzer:
     @twrapper(3)
     def thread3(self, tid: int):
         wszMapSemR = self.wszMapLock.gen_rlock()
-        blocked = ['sfence.vma'] if (self.atk in ['U2M', 'U2S']
-                                     and self.com == 'ATTACKER') else []
-        gen = Generator(self.conf.supported_isa,
-                        self.conf.blocking_instructions + blocked,
-                        {'call': 18})
+        gen_cache: Dict[Tuple[str, str], Generator] = {}
+
+        def get_generator(atk: str, com: str) -> Generator:
+            blocked = ['sfence.vma'] if (atk in ['U2M', 'U2S']
+                                         and com == 'ATTACKER') else []
+            key = (atk, com)
+            if key not in gen_cache:
+                gen_cache[key] = Generator(self.conf.supported_isa,
+                                           self.conf.blocking_instructions + blocked,
+                                           {'call': 18})
+            return gen_cache[key]
 
         while not self.prev_trgs.empty():
             time.sleep(1)
 
         while not self.stopped:
-            if not self.prev_dinputs.empty():
-                name = self.prev_dinputs.get()
-                prg = f'{self.dinput}/{name}'
-
-                asm = self.pre.extract_block(prg, TSX)
-
-                os.remove(f'{prg}.S')
-
-            elif random.random() < self.t3_thr and self.scdNames:
-                name = random.choice(self.scdNames)
-                prg = f'{self.dinput}/{name}'
-
-                seed = self.pre.extract_block(prg, TSX).split('\n')
-                asm = gen.mutate_tsx(TSX, seed)
-            else:
-                asm = gen.create_tc(TSX, False, True)
-
             wszMapSemR.acquire()
 
             wpool = [(k, v[1]) for k, v in self.wszMap.items()]
@@ -602,6 +604,37 @@ class SpecDoctorFuzzer:
             name = random.choice(self.wszMap[rbi][0])[0]
             tprg = self.triggers + '/' + name
             atk, com, ent, loc = parse_name(name)[0:4]
+            gen = get_generator(atk, com)
+
+            asm = None
+
+            # Reuse diff inputs generated from previous sessions if compatible
+            if not self.prev_dinputs.empty():
+                recycled = []
+                while not self.prev_dinputs.empty():
+                    candidate = self.prev_dinputs.get()
+                    if parse_name(candidate)[0] == atk:
+                        prg = f'{self.dinput}/{candidate}'
+                        asm = self.pre.extract_block(prg, TSX)
+                        os.remove(f'{prg}.S')
+                        break
+                    recycled.append(candidate)
+
+                for candidate in recycled:
+                    self.prev_dinputs.put(candidate)
+
+            # Mutate existing inputs with the same attack configuration
+            if asm is None and random.random() < self.t3_thr and self.scdNames:
+                candidates = [n for n in self.scdNames
+                              if parse_name(n)[0] == atk]
+                if candidates:
+                    sel = random.choice(candidates)
+                    prg = f'{self.dinput}/{sel}'
+                    seed = self.pre.extract_block(prg, TSX).split('\n')
+                    asm = gen.mutate_tsx(TSX, seed)
+
+            if asm is None:
+                asm = gen.create_tc(TSX, False, True)
 
             logs = []
             seeds = []
@@ -659,10 +692,16 @@ class SpecDoctorFuzzer:
 
     @twrapper(4)
     def thread4(self, tid: int):
-        blocked = ['sfence.vma'] if (self.atk in ['U2M', 'U2S']) else []
-        gen = Generator(self.conf.supported_isa,
-                        self.conf.blocking_instructions + blocked,
-                        {'call': 18})
+        gen_cache: Dict[Tuple[str, str], Generator] = {}
+
+        def get_generator(atk: str, com: str) -> Generator:
+            blocked = ['sfence.vma'] if (atk in ['U2M', 'U2S']) else []
+            key = (atk, com)
+            if key not in gen_cache:
+                gen_cache[key] = Generator(self.conf.supported_isa,
+                                           self.conf.blocking_instructions + blocked,
+                                           {'call': 18})
+            return gen_cache[key]
 
         while not self.stopped:
             self.recvMapSem.acquire()
@@ -678,6 +717,7 @@ class SpecDoctorFuzzer:
             dprg = f'{self.dinput}/{name}'
             atk, com, ent, loc = parse_name(name)[0:4]
 
+            gen = get_generator(atk, com)
             asm = gen.create_tc(RCV, False, False, True)
 
             logs = []
